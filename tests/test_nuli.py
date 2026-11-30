@@ -150,6 +150,59 @@ class NuliTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(all(args.kwargs["thread_id"] == "native-thread" for args in run.await_args_list))
         self.assertEqual(output.getvalue(), "[Edit] Ready to push\n" * 2)
 
+    async def test_push_and_its_login_followups_stay_in_the_review_task(self):
+        review_request = "你看看仓库代码哪里还能优化"
+        blocker = "推送失败，需要先登录 GitHub CLI。"
+        travel = {"id": str(uuid4()), "title": "北海道札幌行程", "goal": "安排札幌旅行", "updatedAt": 1,
+                  "artifacts": [], "history": [], "codexThreadId": "travel-thread"}
+        novel = {**travel, "id": str(uuid4()), "title": "写一篇小说", "goal": "写一篇言情小说",
+                 "codexThreadId": "novel-thread"}
+        for task in (travel, novel):
+            self.store.save_task(task)
+
+        async def router(messages, tools):
+            payload = json.loads(messages[-1]["content"])
+            request = payload["input"]
+            if request == review_request:
+                return routed("new", title="代码审查")
+            active = payload["active_task"]
+            self.assertIn(active["id"], {card["id"] for card in payload["tasks"]})
+            if request == "札幌冬天好玩吗":
+                return routed("resume", id=travel["id"])
+            if request == "我的小说写得怎么样啊":
+                self.assertEqual(active["id"], travel["id"])
+                return routed("resume", id=novel["id"])
+            self.assertEqual(active["id"], review["task"]["id"])
+            self.assertLessEqual(len(active["recent"]), 4)
+            self.assertTrue(any("GitHub CLI" in item["content"] for item in active["recent"]))
+            return routed("resume", id=active["id"])
+
+        async def execute(prompt, trace, progress, *, thread_id, interrupted_turn, checkpoint):
+            native = thread_id or ("review-thread" if prompt == review_request else "parallel-thread")
+            checkpoint(native, "native-turn")
+            answer = "先用 GitHub CLI 完成设备认证。" if prompt == "怎么登录" else blocker
+            return CodexResult(answer, native, [])
+
+        executor = CodexAgent(self.root, False)
+        assistant = Assistant(self.store, router, executor=executor)
+        with patch.object(executor, "run", side_effect=execute) as run:
+            review = await assistant.send(review_request)
+            await assistant.send("改第一点")
+            await assistant.send(self.store.enqueue("写一首短诗", new_task=True))
+            followups = ("push", "别问我yesorno了，都选yes", "好了没", "怎么登录", "github",
+                         "我在网页版已经登陆了啊", "推送代码啊", "我问的就是怎么完成github登陆了")
+            for request in followups:
+                response = await assistant.send(request)
+                self.assertEqual(response["task"]["id"], review["task"]["id"])
+            main_task = self.store.load_task(review["task"]["id"])
+            self.assertEqual([message["content"] for message in main_task["history"] if message["role"] == "user"],
+                             [review_request, "改第一点", *followups])
+            self.assertEqual([call.kwargs["thread_id"] for call in run.await_args_list[-len(followups):]],
+                             ["review-thread"] * len(followups))
+            self.assertEqual((await assistant.send("札幌冬天好玩吗"))["task"]["id"], travel["id"])
+            self.assertEqual((await assistant.send("我的小说写得怎么样啊"))["task"]["id"], novel["id"])
+        self.assertEqual(len(self.store.task_cards()), 4)
+
     def long_task(self):
         history = []
         for index in range(9):

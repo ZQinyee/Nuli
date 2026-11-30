@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from itertools import islice
 from typing import Sequence
 
 
@@ -26,6 +27,12 @@ def clip(text: str, limit: int) -> str:
     edge = max(0, (limit - len(marker)) // 2)
     return (data[:edge].decode("utf-8", errors="ignore") + marker.decode("ascii")
             + (data[-edge:].decode("utf-8", errors="ignore") if edge else ""))
+
+
+def recent_dialogue(history: Sequence[dict], limit: int) -> list[dict]:
+    messages = ({"role": item["role"], "content": item["content"]} for item in reversed(history)
+                if item["role"] in ("user", "assistant") and item.get("content"))
+    return list(islice(messages, limit))[::-1]
 
 
 def turn_boundaries(history: Sequence[dict], start: int) -> list[int]:
