@@ -9,10 +9,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from uuid import uuid4
 
+from .search import history_keywords
+
 
 TASK_FILE = re.compile(r"[a-f0-9-]{36}\.json")
 QUEUED_FILE = re.compile(r"\d{13}-[a-f0-9-]{36}\.queued\.json")
 TURN_FILE = re.compile(r"\d{13}-[a-f0-9-]{36}(?:\.([1-9]\d*))?\.json")
+TASK_INDEX_VERSION = 1
 
 
 def local_directory(path: Path) -> Path:
@@ -117,7 +120,8 @@ class Store:
     def _task_card(task: dict) -> dict:
         return {"id": task["id"], "title": task["title"], "goal": task["goal"][:500],
                 "artifacts": task["artifacts"], "updatedAt": task["updatedAt"],
-                "summary": task.get("memory", {}).get("text", "")}
+                "summary": task.get("memory", {}).get("text", ""),
+                "historyKeywords": history_keywords(task.get("history", []))}
 
     def _read_index(self, revision: int) -> dict | None:
         if self.index_path.is_symlink():
@@ -126,13 +130,14 @@ class Store:
             index = read_json(self.index_path)
         except (OSError, ValueError):
             return None
-        if isinstance(index, dict) and index.get("revision") == revision and isinstance(index.get("cards"), dict):
+        if (isinstance(index, dict) and index.get("version") == TASK_INDEX_VERSION
+                and index.get("revision") == revision and isinstance(index.get("cards"), dict)):
             return index["cards"]
         return None
 
     def _save_index(self, revision: int, cards: dict) -> None:
         try:
-            save_json(self.index_path, {"revision": revision, "cards": cards})
+            save_json(self.index_path, {"version": TASK_INDEX_VERSION, "revision": revision, "cards": cards})
         except OSError:
             # Task files are authoritative. A later lookup can rebuild the cache.
             pass

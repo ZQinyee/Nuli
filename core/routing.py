@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 
+from .search import search_terms
 from .storage import Store
 
 
@@ -10,19 +11,6 @@ FOLLOWUP = re.compile(
     r"|\b(?:continue|resume|follow[- ]up|earlier|previous(?:ly)?|last time|what happened to)\b",
     re.I,
 )
-WORDS = re.compile(r"[a-z0-9]+|[\u3400-\u9fff]+")
-STOP_WORDS = {"of", "in", "to", "is", "it", "the", "was", "and", "did", "on", "that", "this", "please"}
-
-
-def search_terms(text: str) -> set[str]:
-    terms = set()
-    for word in WORDS.findall(text.casefold()):
-        if word.isascii():
-            if len(word) > 1 and word not in STOP_WORDS:
-                terms.add(word)
-        else:
-            terms.update(word[index:index + 2] for index in range(len(word) - 1))
-    return terms
 
 
 def excerpt(text: str, hits: set[str]) -> str:
@@ -63,7 +51,7 @@ def routing_candidates(store: Store, request: str, cards: list[dict]) -> list[di
     scan_history = FOLLOWUP.search(request) and all(missing for _, missing, _, _ in matches)
     ranked = []
     for card, missing, score, evidence in matches:
-        if scan_history:
+        if scan_history and any(word in card["historyKeywords"] for word in missing):
             count, snippet = history_match(store.load_task(card["id"]), missing)
             score += count
             evidence = snippet or evidence

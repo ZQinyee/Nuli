@@ -16,6 +16,7 @@ from core.codex_agent import CodexAgent, CodexResult
 from core.jobs import Jobs
 from core.memory import size
 from core.models import ModelReply, codex_usage
+from core.routing import routing_candidates
 from core.storage import Store, save_json
 from core.terminal import markdown_fragments
 from core.tools import Workspace
@@ -356,6 +357,48 @@ class NuliTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.store.task_cards()[0]["title"], "Updated report")
         self.assertEqual(writer.load_task(task["id"])["history"], task["history"])
 
+    def test_legacy_task_index_rebuilds_history_keywords_and_tracks_changes(self):
+        task = {"id": str(uuid4()), "title": "Report", "goal": "Write a report", "updatedAt": 1,
+                "artifacts": [], "history": [reply("The parser is ready.")]}
+        self.store.save_task(task)
+        cards = {card["id"]: card for card in self.store.task_cards()}
+        cards[task["id"]].pop("historyKeywords")
+        save_json(self.store.index_path, {"revision": self.store.tasks.stat().st_mtime_ns, "cards": cards})
+
+        reader = Store(self.root)
+        self.assertIn("parser", reader.task_cards()[0]["historyKeywords"])
+        writer = Store(self.root)
+        with patch.object(reader, "_iter_tasks", side_effect=AssertionError("unnecessary rebuild")):
+            self.assertIn("parser", reader.task_cards()[0]["historyKeywords"])
+            writer.save_task({**task, "updatedAt": 2, "history": [reply("The router is ready.")]})
+            keywords = reader.task_cards()[0]["historyKeywords"]
+        self.assertIn("router", keywords)
+        self.assertNotIn("parser", keywords)
+
+    def test_history_index_only_loads_matching_tasks_after_restart(self):
+        archived = {"id": str(uuid4()), "title": "旧记录", "goal": "Earlier work", "updatedAt": 0,
+                    "artifacts": [], "history": [reply("The ROUTER is ready."),
+                                                 {"role": "user", "content": "优化仓库代码"}]}
+        self.store.save_task(archived)
+        for index in range(40):
+            self.store.save_task({"id": str(uuid4()), "title": f"Report {index}", "goal": "Write a report",
+                                  "updatedAt": index + 1, "artifacts": [],
+                                  "history": [reply("An unrelated response."),
+                                              {"role": "tool", "content": "优化仓库代码 ROUTER"}]})
+        self.store.task_cards()
+        reader = Store(self.root)
+        with patch.object(reader, "_iter_tasks", side_effect=AssertionError("full history scan")):
+            cards = reader.task_cards()
+            for request, evidence in (("继续优化仓库代码", "优化仓库代码"), ("continue route", "ROUTER"),
+                                      ("continue he", "The")):
+                with self.subTest(request=request), patch.object(reader, "load_task", wraps=reader.load_task) as load:
+                    candidates = routing_candidates(reader, request, cards)
+                    load.assert_called_once_with(archived["id"])
+                    self.assertEqual(candidates[0]["id"], archived["id"])
+                    self.assertIn(evidence, candidates[0]["match"])
+                    self.assertLessEqual(len(candidates), 20)
+                    self.assertIn(cards[0]["id"], [card["id"] for card in candidates])
+
     async def test_routes_older_tasks_by_metadata_summary_and_history(self):
         def task(title, updated, *, history=None, summary=None):
             record = {"id": str(uuid4()), "title": title, "goal": title, "updatedAt": updated,
@@ -380,6 +423,7 @@ class NuliTests(unittest.IsolatedAsyncioTestCase):
                 payload = json.loads(messages[-1]["content"])
                 self.assertLessEqual(len(payload["tasks"]), 20)
                 self.assertEqual(payload["tasks"][0]["id"], expected)
+                self.assertNotIn("historyKeywords", payload["tasks"][0])
                 self.assertIn(recent[-1], [card["id"] for card in payload["tasks"]])
                 if keyword:
                     self.assertIn(keyword, payload["tasks"][0]["match"])
@@ -389,10 +433,7 @@ class NuliTests(unittest.IsolatedAsyncioTestCase):
                 result = await Assistant(self.store, chat).send(request, self.workspace)
             self.assertEqual(result["task"]["id"], expected)
             loaded = {call.args[0] for call in load.call_args_list}
-            if expected == novel:
-                self.assertIn(recent[-1], loaded)
-            else:
-                self.assertEqual(loaded, {expected})
+            self.assertEqual(loaded, {expected})
 
         async def clarify(messages, tools):
             return routed("clarify", question="你想接着聊哪项任务？")
