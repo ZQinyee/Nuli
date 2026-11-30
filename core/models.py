@@ -7,12 +7,10 @@ import re
 import shutil
 import subprocess
 import sys
-from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Awaitable, Callable, Union
-from urllib.parse import urljoin
 
 from .jobs import stop_process
 
@@ -136,38 +134,3 @@ def codex() -> Chat:
             return ModelReply(message, "codex", codex_usage(events))
 
     return chat
-
-
-def configured_provider() -> str:
-    return os.getenv("YCODE_PROVIDER") or ("ollama" if os.getenv("YCODE_BASE_URL") or os.getenv("YCODE_MODEL") else "codex")
-
-
-@asynccontextmanager
-async def configured_chat():
-    base_url, model = os.getenv("YCODE_BASE_URL"), os.getenv("YCODE_MODEL")
-    provider = configured_provider()
-    if provider == "codex":
-        yield codex()
-        return
-    if provider != "ollama":
-        raise ValueError("YCODE_PROVIDER must be codex or ollama.")
-    import httpx
-
-    url = urljoin(base_url or "http://127.0.0.1:11434", "/api/chat")
-    model = model or "qwen3:4b"
-    async with httpx.AsyncClient(timeout=120) as client:
-        async def chat(messages: list[dict], tools: list[dict]) -> ModelReply:
-            try:
-                response = await asyncio.wait_for(client.post(url, json={
-                    "model": model, "messages": messages, "tools": tools, "stream": False,
-                }), 120)
-            except (asyncio.TimeoutError, httpx.TimeoutException) as error:
-                raise RuntimeError("Ollama did not respond within 120 seconds.") from error
-            if not response.is_success:
-                raise RuntimeError(f"Ollama HTTP {response.status_code}: {response.text[:500]}")
-            data = response.json()
-            usage = token_counts(input_tokens=data.get("prompt_eval_count"), output_tokens=data.get("eval_count"),
-                                 cached_input_tokens=data.get("prompt_eval_cached_count"))
-            return ModelReply(data["message"], "ollama", usage, data.get("model") or model)
-
-        yield chat

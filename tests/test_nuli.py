@@ -3,31 +3,23 @@ import contextlib
 import io
 import json
 import os
-import subprocess
 import sys
 import tempfile
-import threading
 import unittest
-from hashlib import sha256
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import AsyncMock, call, patch
 from uuid import uuid4
 
 from core.agent import Assistant, run_turn
-from core.cli import Console, command, show_preview
+from core.cli import Console, run_cli, show_preview
 from core.codex_agent import CodexAgent, CodexResult
-from core.git import apply_push, git, prepare_push
 from core.jobs import Jobs
 from core.memory import size
-from core.models import codex_usage
+from core.models import ModelReply, codex_usage
 from core.storage import Store, save_json
 from core.terminal import markdown_fragments
 from core.tools import Workspace
 from core.trace import Trace
-
-
-CLI = Path(__file__).resolve().parents[1] / "nuli.py"
 
 
 def reply(content="", /, *, tool=None, **arguments):
@@ -143,48 +135,19 @@ class NuliTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(seen, ["thread/resume"])
         self.assertEqual(result.answer, "The command already finished.")
 
-    async def test_push_uses_approved_files_and_preserves_other_staged_changes(self):
-        remote = self.root / "remote.git"
-        repo = self.root / "repo"
-        repo.mkdir()
-        await git(self.root, "init", "--bare", str(remote))
-        await git(repo, "init", "-b", "main")
-        await git(repo, "config", "user.name", "Ycode Test")
-        await git(repo, "config", "user.email", "ycode@example.invalid")
-        await git(repo, "config", "commit.gpgsign", "false")
-        await git(repo, "config", "core.hooksPath", str(self.root / "no-hooks"))
-        tracked, unrelated, created = (repo / name for name in ("edited.txt", "elsewhere.txt", "new.txt"))
-        tracked.write_text("initial\n")
-        unrelated.write_text("keep staged later\n")
-        await git(repo, "add", "--", tracked.name, unrelated.name)
-        await git(repo, "commit", "-m", "Initial")
-        await git(repo, "remote", "add", "origin", str(remote))
-        await git(repo, "push", "-u", "origin", "main")
-
-        tracked.write_text("approved\n")
-        created.write_text("new approved file\n")
-        unrelated.write_text("unrelated staged change\n")
-        await git(repo, "add", "--", unrelated.name)
-        approved = {path.name: sha256(path.read_bytes()).hexdigest() for path in (tracked, created)}
-        self.assertEqual(command("push 吧"), "/push")
-        plan = await prepare_push(repo, approved)
-        self.assertEqual(plan.message, "Apply Ycode edits")
-        self.assertIn("Push main to origin/main", plan.preview())
-        self.assertIn("+approved", plan.preview())
-        self.assertNotIn(unrelated.name, plan.preview())
-        self.assertEqual(await git(remote, "rev-parse", "refs/heads/main"), plan.head + "\n")
-
-        tracked.write_text("changed after review\n")
-        with self.assertRaisesRegex(ValueError, "changed after approval"):
-            await apply_push(repo, approved, plan)
-        self.assertEqual(await git(repo, "rev-parse", "HEAD"), plan.head + "\n")
-        tracked.write_text("approved\n")
-        commit = await apply_push(repo, approved, plan)
-        self.assertEqual(await git(remote, "rev-parse", "refs/heads/main"), commit + "\n")
-        self.assertEqual(await git(repo, "diff", "--cached", "--name-only"), unrelated.name + "\n")
-        self.assertEqual(await git(repo, "show", "HEAD:elsewhere.txt"), "keep staged later\n")
-        self.assertEqual(await git(repo, "show", "HEAD:new.txt"), "new approved file\n")
-        self.assertIsNone(await prepare_push(repo, approved))
+    async def test_console_push_resumes_the_current_codex_session(self):
+        task = {"id": str(uuid4()), "title": "Edit", "goal": "Edit the project", "updatedAt": 1,
+                "artifacts": [], "history": [], "codexThreadId": "native-thread"}
+        self.store.save_task(task)
+        console = Console(self.root, self.unexpected_chat, True)
+        result = CodexResult("Ready to push", "native-thread", [])
+        with patch.object(console.assistant.executor, "run", return_value=result) as run:
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                await console.run(console.entry("/push"))
+                await console.run(console.entry("push 吧"))
+        self.assertEqual([args.args[0] for args in run.await_args_list], ["push", "push 吧"])
+        self.assertTrue(all(args.kwargs["thread_id"] == "native-thread" for args in run.await_args_list))
+        self.assertEqual(output.getvalue(), "[Edit] Ready to push\n" * 2)
 
     def long_task(self):
         history = []
@@ -255,43 +218,6 @@ class NuliTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("Turn 0:", batches[1])
         self.assertIn("Facts from early turns", batches[1])
         self.assertGreater(self.store.load_task(task["id"])["memory"]["through"], through)
-
-    async def test_summary_starts_when_idle_and_finishes_alongside_new_turn(self):
-        task = self.long_task()
-        summarizing, finish = asyncio.Event(), asyncio.Event()
-
-        async def chat(messages, tools):
-            if tools:
-                return reply("OK")
-            summarizing.set()
-            await finish.wait()
-            return reply("Original summary completed")
-
-        with patch.dict(os.environ, {"YCODE_CONTEXT_BYTES": "4096"}):
-            console = Console(self.root, chat, False)
-        console.session = object()
-        console.queue.append(self.store.enqueue("继续 [Report]：second"))
-        with contextlib.redirect_stdout(io.StringIO()):
-            try:
-                await console.run(self.store.enqueue("继续 [Report]：first"))
-                self.assertIsNone(console.summary_worker)
-                await console.run(console.queue.popleft())
-                await asyncio.wait_for(summarizing.wait(), 2)
-                worker = console.summary_worker
-                await asyncio.wait_for(console.run(self.store.enqueue("继续 [Report]：third")), 2)
-                saved = self.store.load_task(task["id"])
-                self.assertEqual(saved["history"][-2]["content"], "继续 [Report]：third")
-                self.assertNotIn("memory", saved)
-                finish.set()
-                await asyncio.wait_for(worker, 2)
-            finally:
-                console.quit.set()
-                if console.summary_worker:
-                    console.summary_worker.cancel()
-                    await asyncio.gather(console.summary_worker, return_exceptions=True)
-        saved = self.store.load_task(task["id"])
-        self.assertEqual(saved["memory"]["text"], "Original summary completed")
-        self.assertEqual(saved["history"][-2]["content"], "继续 [Report]：third")
 
     async def test_save_failure_resumes_finished_answer_without_model(self):
         async def chat(messages, tools):
@@ -634,7 +560,7 @@ class NuliTests(unittest.IsolatedAsyncioTestCase):
 
     def test_edit_preview_shows_line_diff_with_limited_context(self):
         path = self.root / "demo.py"
-        before = "# Distant line\n\nimport httpx\n\nasync def chat():\n    model = 'old'\n    return model\n"
+        before = "# Distant line\n\nimport os\n\nasync def chat():\n    model = 'old'\n    return model\n"
         after = before.replace("'old'", "'新'")
         path.write_text(before)
         workspace = Workspace(self.root, True)
@@ -684,45 +610,34 @@ class NuliTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("[JOB 1] EXIT 7", jobs.status())
         self.assertIn("[JOB 2] STOPPED SIGTERM", jobs.status())
 
-    def test_cli_reads_a_file_and_returns_tool_output_to_ollama(self):
-        class Handler(BaseHTTPRequestHandler):
-            def do_POST(self):
-                messages = json.loads(self.rfile.read(int(self.headers["Content-Length"])))["messages"]
-                last = messages[-1]
-                if last["role"] == "user":
-                    response = reply(tool="read_file", path="missing.txt")
-                    response["tool_calls"] += reply(tool="read_file", path="note.txt")["tool_calls"]
-                elif last["role"] == "tool" and messages[-2]["content"].startswith("Tool error: "):
-                    response = reply(last["content"])
-                else:
-                    self.send_error(400, "Missing tool error feedback")
-                    return
-                document = json.dumps({"message": response, "model": "mock", "prompt_eval_count": 25,
-                                       "prompt_eval_cached_count": 5, "eval_count": 5}).encode()
-                self.send_response(200)
-                self.end_headers()
-                self.wfile.write(document)
-
-            def log_message(self, *args):
-                pass
-
-        (self.root / "note.txt").write_text("notes from the workspace", encoding="utf-8")
-        with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
-            thread = threading.Thread(target=server.serve_forever, daemon=True)
-            thread.start()
-            try:
-                env = {**os.environ, "YCODE_PROVIDER": "ollama", "NO_PROXY": "127.0.0.1",
-                       "YCODE_TOKEN_RATES_USD": '{"input":2,"cached_input":0.5,"output":4}',
-                       "YCODE_BASE_URL": f"http://127.0.0.1:{server.server_port}"}
-                result = subprocess.run([sys.executable, str(CLI), "Read note.txt"], cwd=self.root, env=env,
-                                        capture_output=True, text=True, timeout=10)
-                self.assertEqual((result.returncode, result.stdout.strip(), result.stderr),
-                                 (0, "notes from the workspace", ""))
-            finally:
-                server.shutdown()
-                thread.join()
+    async def test_one_shot_cli_uses_codex(self):
+        result = CodexResult("Native output", "native-thread", [])
+        with patch("core.cli.Path.cwd", return_value=self.root), patch.object(CodexAgent, "run", return_value=result) as run:
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                await run_cli(False, "Read note.txt")
+        self.assertEqual(output.getvalue(), "Native output\n")
+        self.assertEqual(run.await_args.args[0], "Read note.txt")
+        self.assertTrue(run.await_args.kwargs["ephemeral"])
         events, = self.traces()
         self.assertEqual(events[0]["mode"], "one_shot")
+
+    async def test_tool_trace_records_errors_usage_and_cost(self):
+        async def chat(messages, tools):
+            last = messages[-1]
+            if last["role"] == "user":
+                response = reply(tool="read_file", path="missing.txt")
+                response["tool_calls"] += reply(tool="read_file", path="note.txt")["tool_calls"]
+            else:
+                self.assertTrue(messages[-2]["content"].startswith("Tool error: "))
+                response = reply(last["content"])
+            return ModelReply(response, "mock", {"input_tokens": 25, "cached_input_tokens": 5, "output_tokens": 5}, "mock")
+
+        (self.root / "note.txt").write_text("notes from the workspace", encoding="utf-8")
+        with patch.dict(os.environ, {"YCODE_TOKEN_RATES_USD": '{"input":2,"cached_input":0.5,"output":4}'}):
+            with Trace(self.root).run("Read note.txt", "test") as trace:
+                answer, _ = await run_turn("Read note.txt", chat, self.workspace, trace=trace)
+        self.assertEqual(answer, "notes from the workspace")
+        events, = self.traces()
         self.assertEqual(len({event["run_id"] for event in events}), 1)
         model_ends = [event for event in events if event["event"] == "model.finished"]
         self.assertEqual([event["step_id"] for event in model_ends], [1, 2])

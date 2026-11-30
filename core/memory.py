@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import os
 from typing import Sequence
 
 
@@ -9,13 +8,6 @@ DEFAULT_CONTEXT_BYTES = 48 * 1024
 RECENT_TURNS = 3
 MAX_SUMMARY_BATCH_BYTES = 8 * 1024
 MAX_SUMMARY_TEXT_BYTES = 2 * 1024
-
-
-def context_budget() -> int:
-    value = int(os.getenv("YCODE_CONTEXT_BYTES", str(DEFAULT_CONTEXT_BYTES)))
-    if value < 4096:
-        raise ValueError("YCODE_CONTEXT_BYTES must be at least 4096.")
-    return value
 
 
 def encode(value) -> str:

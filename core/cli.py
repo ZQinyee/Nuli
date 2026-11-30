@@ -8,33 +8,24 @@ import signal
 import sys
 import time
 from collections import deque
-from hashlib import sha256
 from pathlib import Path
-from typing import Awaitable, Callable
 
-from .agent import Assistant, review_change, run_turn
+from .agent import Assistant
 from .codex_agent import CodexAgent
-from .git import apply_push, prepare_push
 from .jobs import Jobs
-from .memory import context_budget
-from .models import Chat, configured_chat, configured_provider
+from .models import Chat, codex
 from .storage import Store
-from .tools import Edit, Workspace
+from .tools import Edit
 from .trace import Trace
 
 
 STATUS = {
     "routing": ("FINDING THE RIGHT TASK", "CONNECTING THE DOTS", "LOOKING FOR A MATCH"),
     "answering": ("ON IT", "PUTTING THE ANSWER TOGETHER", "STILL WORKING ON IT"),
-    "listing": ("SCANNING THE FOLDER",), "reading": ("READING THE FILE",),
-    "editing": ("DRAFTING THE CHANGE",), "tool": ("RUNNING A TOOL",),
-    "git": ("CHECKING GIT CHANGES",), "pushing": ("PUSHING GIT COMMIT",),
     "code_command": ("CODEX IS RUNNING A COMMAND",), "code_edit": ("CODEX IS EDITING FILES",),
 }
 FRAMES = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 QUEUE_STYLES = ("class:queue0", "class:queue1", "class:queue2", "class:queue3")
-EDIT_PROMPT = "APPLY THIS EDIT? [Y/N] "
-PUSH_PROMPT = "COMMIT AND PUSH? [Y/N] "
 CODEX_PROMPT = "ALLOW CODEX ACTION? [Y/N] "
 
 
@@ -94,15 +85,6 @@ async def show_preview(answer: str, preview: str = "", *, title: str = "", markd
         print_formatted_text(output, fragments, styles, color_depth=depth)
 
 
-async def confirm_edit(edit: Edit, ask: Callable[[], Awaitable[bool]], *, answer: str, title: str = "") -> bool:
-    await show_preview(answer, edit.preview(), title=title, markdown=True)
-    if not await ask():
-        return False
-    edit.apply()
-    print("Edit applied.")
-    return True
-
-
 def command(text: str) -> str | None:
     lowered = text.lower()
     if lowered in ("/exit", "/cancel", "/resume", "/push"):
@@ -115,13 +97,10 @@ def command(text: str) -> str | None:
 
 
 class Console:
-    def __init__(self, root: Path, chat: Chat, allow_edit: bool, *, delegate: bool = False):
-        self.root = root
-        self.allow_edit = allow_edit
+    def __init__(self, root: Path, chat: Chat, allow_edit: bool):
         self.store = Store(root)
         approval = self.approve_codex if sys.stdin.isatty() and sys.stdout.isatty() else None
-        executor = CodexAgent(root, allow_edit, approval) if delegate else None
-        self.assistant = Assistant(self.store, chat, context_bytes=context_budget(), executor=executor)
+        self.assistant = Assistant(self.store, chat, executor=CodexAgent(root, allow_edit, approval))
         self.jobs = Jobs(root)
         self.saved = self.store.queued()
         self.queue: deque = deque()
@@ -132,15 +111,10 @@ class Console:
         self.background: set[asyncio.Task] = set()
         self.review_lock = asyncio.Lock()
         self.approval: asyncio.Future | None = None
-        self.approval_prompt = EDIT_PROMPT
         self.approval_has_draft = False
-        self.approved_files: dict[str, str] = {}
         self.session = None
         self.queue_count = 0
         self.queue_changed_at = 0.0
-        self.requests = 0
-        self.summary_queue: dict[str, None] = {}
-        self.summary_worker: asyncio.Task | None = None
 
     def prompt(self):
         from prompt_toolkit.formatted_text import FormattedText
@@ -175,7 +149,7 @@ class Console:
         if output:
             output.append(("", "\n"))
         waiting = self.approval is not None and not self.approval_has_draft
-        output.append(("", self.approval_prompt if waiting else "NULI> "))
+        output.append(("", CODEX_PROMPT if waiting else "NULI> "))
         return FormattedText(output)
 
     def interrupt(self):
@@ -188,48 +162,22 @@ class Console:
         else:
             self.quit.set()
 
-    async def review(self, answer: str, title: str, edit: Edit | None) -> bool:
+    async def show_answer(self, answer: str, title: str, _edit: Edit | None) -> bool:
         self.running.pop(asyncio.current_task(), None)
-        if not edit:
-            await show_preview(answer, title=title, markdown=True)
-            return False
-        async with self.review_lock:
-            applied = await confirm_edit(edit, self.ask_approval, answer=answer, title=title)
-            if applied:
-                self.approved_files[edit.relative_path] = sha256(edit.after.encode("utf-8")).hexdigest()
-            return applied
-
-    async def ask_approval(self, prompt: str = EDIT_PROMPT) -> bool:
-        if self.session is None or self.quit.is_set():
-            return False
-        self.approval_has_draft = bool(self.session.default_buffer.text)
-        self.approval_prompt = prompt
-        self.approval = asyncio.get_running_loop().create_future()
-        try:
-            return await self.approval
-        finally:
-            self.approval = None
+        await show_preview(answer, title=title, markdown=True)
+        return False
 
     async def approve_codex(self, detail: str, diff: str) -> bool:
         async with self.review_lock:
             await show_preview(detail, diff)
-            return await self.ask_approval(CODEX_PROMPT)
-
-    async def push(self, progress: Callable[[str], None]) -> None:
-        async with self.review_lock:
-            progress("git")
-            plan = await prepare_push(self.root, self.approved_files)
-            if plan is None:
-                print("NO APPROVED CHANGES OR LOCAL COMMITS TO PUSH.")
-                return
-            progress("")
-            await show_preview(plan.preview())
-            prompt = PUSH_PROMPT if plan.files else "PUSH LOCAL COMMITS? [Y/N] "
-            if not await self.ask_approval(prompt):
-                return
-            progress("pushing")
-            commit = await apply_push(self.root, self.approved_files, plan)
-            print(f"Pushed {commit[:12]} to {plan.remote}/{plan.target.removeprefix('refs/heads/')}.")
+            if self.session is None or self.quit.is_set():
+                return False
+            self.approval_has_draft = bool(self.session.default_buffer.text)
+            self.approval = asyncio.get_running_loop().create_future()
+            try:
+                return await self.approval
+            finally:
+                self.approval = None
 
     async def run(self, entry: dict | str):
         if entry == "/exit":
@@ -238,7 +186,6 @@ class Console:
         if entry == "/cancel":
             self.assistant.pending = None
             return
-        self.requests += 1
         task = asyncio.current_task()
         started = time.monotonic()
         self.running[task] = "", started, started
@@ -248,11 +195,8 @@ class Console:
             self.running[task] = stage, started, changed if previous == stage else time.monotonic()
 
         try:
-            if entry == "/push":
-                await self.push(progress)
-                return
             result = await self.assistant.send(None if entry == "/resume" else entry,
-                                               Workspace(self.root, self.allow_edit), progress, self.review)
+                                               progress=progress, review=self.show_answer)
             if entry == "/resume":
                 restored = self.saved
                 self.saved = []
@@ -265,38 +209,13 @@ class Console:
                 print(result["question"] + " (/CANCEL TO START OVER)")
             if result and "notice" in result:
                 print(result["notice"])
-            if result and "task" in result and self.session is not None and not self.assistant.executor:
-                self.summary_queue[result["task"]["id"]] = None
         except asyncio.CancelledError:
             if not self.quit.is_set():
-                print("GIT COMMAND STOPPED. TYPE /PUSH TO REVIEW." if entry == "/push"
-                      else "REQUEST STOPPED. TYPE /RESUME TO CONTINUE.")
+                print("REQUEST STOPPED. TYPE /RESUME TO CONTINUE.")
         except Exception as error:
             print(f"nuli: {error}", file=sys.stderr)
         finally:
             self.running.pop(task, None)
-            self.requests -= 1
-            self.start_summary()
-
-    def start_summary(self) -> None:
-        if self.summary_worker or self.requests or self.queue or self.quit.is_set() or not self.summary_queue:
-            return
-        self.summary_worker = asyncio.create_task(self.summarize_queue())
-        self.summary_worker.add_done_callback(self.summary_finished)
-
-    async def summarize_queue(self) -> None:
-        while self.summary_queue and not (self.requests or self.queue or self.quit.is_set()):
-            task_id = next(iter(self.summary_queue))
-            self.summary_queue.pop(task_id)
-            try:
-                await self.assistant.summarize(task_id)
-            except Exception:
-                # The model failure is recorded in the trace. Retry after a later turn.
-                pass
-
-    def summary_finished(self, task: asyncio.Task) -> None:
-        self.summary_worker = None
-        self.start_summary()
 
     def launch(self, coroutine):
         async def report():
@@ -340,7 +259,7 @@ class Console:
 
     def entry(self, text: str) -> str | dict:
         action = command(text)
-        if action == "/push" and self.assistant.executor:
+        if action == "/push":
             return self.store.enqueue("push" if text.lower() == "/push" else text)
         return action or self.store.enqueue(text)
 
@@ -359,7 +278,6 @@ class Console:
     async def process_queue(self):
         while not self.quit.is_set():
             if not self.queue:
-                self.start_summary()
                 self.wake.clear()
                 await self.wake.wait()
                 continue
@@ -418,9 +336,6 @@ class Console:
             finally:
                 self.quit.set()
                 self.wake.set()
-                summary_worker = self.summary_worker
-                if summary_worker:
-                    summary_worker.cancel()
                 if self.approval is not None and not self.approval.done():
                     self.approval.set_result(False)
                 for task in list(self.running):
@@ -428,8 +343,6 @@ class Console:
                 reader.cancel()
                 quit_waiter.cancel()
                 await asyncio.gather(reader, worker, quit_waiter, *self.background, return_exceptions=True)
-                if summary_worker:
-                    await asyncio.gather(summary_worker, return_exceptions=True)
                 await self.jobs.close()
                 for kind in signals:
                     loop.remove_signal_handler(kind)
@@ -437,32 +350,18 @@ class Console:
 
 async def run_cli(edit: bool, task: str):
     root = Path.cwd().resolve()
-    delegate = configured_provider() == "codex"
     if not task:
-        async with configured_chat() as chat:
-            await Console(root, chat, edit, delegate=delegate).interact()
+        await Console(root, codex(), edit).interact()
         return
     with Trace(root).run(task, "one_shot") as trace:
-        if delegate:
-            async def approve(detail: str, diff: str) -> bool:
-                await show_preview(detail, diff)
-                return input(CODEX_PROMPT).strip().lower() == "y"
+        async def approve(detail: str, diff: str) -> bool:
+            await show_preview(detail, diff)
+            return input(CODEX_PROMPT).strip().lower() == "y"
 
-            interactive = sys.stdin.isatty() and sys.stdout.isatty()
-            executor = CodexAgent(root, edit, approve if interactive else None)
-            result = await executor.run(task, trace, lambda _: None, ephemeral=True)
-            await show_preview(result.answer, markdown=True)
-            return
-        tools = Workspace(root, edit)
-        async with configured_chat() as chat:
-            answer, _ = await run_turn(task, chat, tools, trace=trace)
-        if tools.edit:
-            async def ask() -> bool:
-                return sys.stdin.isatty() and sys.stdout.isatty() and input(EDIT_PROMPT).strip().lower() == "y"
-
-            await review_change(tools.edit, trace, lambda: confirm_edit(tools.edit, ask, answer=answer))
-        else:
-            await show_preview(answer, markdown=True)
+        interactive = sys.stdin.isatty() and sys.stdout.isatty()
+        executor = CodexAgent(root, edit, approve if interactive else None)
+        result = await executor.run(task, trace, lambda _: None, ephemeral=True)
+        await show_preview(result.answer, markdown=True)
 
 
 def main() -> int:
@@ -474,10 +373,9 @@ def main() -> int:
                "  /bg COMMAND    Run a background command\n"
                "  /jobs          List background commands\n"
                "  /stop JOB_ID   Stop a background command\n"
-               "  /push          Review, commit, and push approved edits\n"
+               "  /push          Ask Codex to push changes for the current task\n"
                "  /resume        Recover interrupted and queued requests\n"
-               "  /exit          Exit Nuli\n\n"
-               "YCODE_PROVIDER selects codex (default) or ollama.",
+               "  /exit          Exit Nuli",
     )
     parser.add_argument("--edit", action="store_true", help="enable edits in the workspace")
     parser.add_argument("task", nargs="*", help="task to run once")

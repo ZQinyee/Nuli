@@ -232,7 +232,7 @@ class Assistant:
                     self.store.save_task(latest)
                     trace.emit("summary.saved", through=through)
 
-    async def send(self, entry: str | dict | None, tools: Tools, progress: Progress = lambda _: None,
+    async def send(self, entry: str | dict | None, tools: Tools | None = None, progress: Progress = lambda _: None,
                    review: Review | None = None, *, instructions: str = INSTRUCTIONS) -> dict | None:
         if isinstance(entry, str):
             entry = self.store.enqueue(entry)
@@ -251,7 +251,7 @@ class Assistant:
         finally:
             turn.release()
 
-    async def _send(self, turn: Turn, tools: Tools, progress: Progress, review: Review | None,
+    async def _send(self, turn: Turn, tools: Tools | None, progress: Progress, review: Review | None,
                     instructions: str, trace: Trace, use_clarification: bool) -> dict:
         record = turn.record
         request, selected = record["request"], record.get("task")
@@ -290,6 +290,8 @@ class Assistant:
         if answer:
             messages = [{"role": "user", "content": request}, {"role": "assistant", "content": answer}]
         else:
+            if tools is None:
+                raise ValueError("Tools are required to execute a task without a Codex agent.")
             answer, messages = await run_turn(request, self.chat, tools, history, progress, instructions, trace=trace,
                                               summary=task.get("memory"), context_bytes=self.context_bytes)
         result = {"id": str(uuid4()), "answer": answer, "messages": messages}
